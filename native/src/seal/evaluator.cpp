@@ -2712,7 +2712,7 @@ namespace seal
         }
     }
 
-    void Evaluator::apply_bsgs_inner_double_hoisted(
+    void Evaluator::apply_bsgs_double_hoisted(
         const Ciphertext &encrypted, const vector<HoistedBSGSGroup> &groups,
         const GaloisKeys &galois_keys, Ciphertext &destination, MemoryPoolHandle pool) const
     {
@@ -2902,9 +2902,95 @@ namespace seal
             });
         };
 
+        auto extend_rotation = [&](const Ciphertext &source, int step) {
+            auto value = allocate_zero_uint(2 * rns_size * coeff_count, pool);
+            if (!step)
+            {
+                for (size_t component = 0; component < 2; ++component)
+                {
+                    for (size_t i = 0; i < decomp_size; ++i)
+                    {
+                        multiply_poly_scalar_coeffmod(
+                            source.data(component) + i * coeff_count, coeff_count,
+                            special % key_modulus[i].value(), key_modulus[i],
+                            value.get() + (component * rns_size + i) * coeff_count);
+                    }
+                }
+                return value;
+            }
+
+            uint32_t elt = galois_tool->get_elt_from_step(step);
+            SEAL_ALLOCATE_GET_RNS_ITER(normal, coeff_count, decomp_size, pool);
+            set_uint(source.data(1), decomp_size * coeff_count, normal);
+            inverse_ntt_negacyclic_harvey(normal, decomp_size, key_ntt_tables);
+            auto digits = allocate_uint(coeff_count * decomp_size * rns_size, pool);
+            for (size_t j = 0; j < decomp_size; ++j)
+            {
+                for (size_t i = 0; i < rns_size; ++i)
+                {
+                    size_t key_index = i == decomp_size ? special_index : i;
+                    CoeffIter out(digits.get() + (j * rns_size + i) * coeff_count);
+                    if (i == j) set_uint(source.data(1) + j * coeff_count, coeff_count, out);
+                    else
+                    {
+                        if (key_modulus[j] <= key_modulus[key_index]) set_uint(normal[j], coeff_count, out);
+                        else modulo_poly_coeffs(normal[j], coeff_count, key_modulus[key_index], out);
+                        ntt_negacyclic_harvey_lazy(out, key_ntt_tables[key_index]);
+                    }
+                }
+            }
+
+            auto &key_vector = galois_keys.data(GaloisKeys::get_index(elt));
+            for (size_t i = 0; i < rns_size; ++i)
+            {
+                size_t key_index = i == decomp_size ? special_index : i;
+                auto lazy = allocate_zero_poly_array(2, coeff_count, 2, pool);
+                PolyIter lazy_iter(lazy.get(), 2, coeff_count);
+                for (size_t j = 0; j < decomp_size; ++j)
+                {
+                    SEAL_ALLOCATE_GET_COEFF_ITER(rotated, coeff_count, pool);
+                    ConstCoeffIter operand(digits.get() + (j * rns_size + i) * coeff_count);
+                    galois_tool->apply_galois_ntt(operand, elt, rotated);
+                    SEAL_ITERATE(iter(key_vector[j].data(), lazy_iter), size_t(2), [&](auto component) {
+                        SEAL_ITERATE(
+                            iter(rotated, get<0>(component)[key_index], get<1>(component)),
+                            coeff_count, [&](auto coefficient) {
+                                unsigned long long product[2]{ 0, 0 };
+                                multiply_uint64(get<0>(coefficient), get<1>(coefficient), product);
+                                add_uint128(product, get<2>(coefficient).ptr(), product);
+                                get<2>(coefficient)[0] = product[0];
+                                get<2>(coefficient)[1] = product[1];
+                            });
+                    });
+                }
+                for (size_t component = 0; component < 2; ++component)
+                {
+                    auto out = value.get() + (component * rns_size + i) * coeff_count;
+                    SEAL_ITERATE(iter(lazy_iter[component], out), coeff_count, [&](auto coefficient) {
+                        get<1>(coefficient) = barrett_reduce_128(
+                            get<0>(coefficient).ptr(), key_modulus[key_index]);
+                    });
+                }
+            }
+            SEAL_ALLOCATE_GET_RNS_ITER(rotated_c0, coeff_count, decomp_size, pool);
+            galois_tool->apply_galois_ntt(
+                ConstRNSIter(source.data(0), coeff_count), decomp_size, elt, rotated_c0);
+            for (size_t i = 0; i < decomp_size; ++i)
+            {
+                auto out = value.get() + i * coeff_count;
+                SEAL_ITERATE(iter(rotated_c0[i], out), coeff_count, [&](auto coefficient) {
+                    get<1>(coefficient) = add_uint_mod(
+                        get<1>(coefficient), multiply_uint_mod(
+                            get<0>(coefficient), special % key_modulus[i].value(), key_modulus[i]),
+                        key_modulus[i]);
+                });
+            }
+            return value;
+        };
+
         bool initialized = false;
-        destination = encrypted;
-        set_zero_poly_array(2, coeff_count, decomp_size, destination.data());
+        double output_scale = 0.0;
+        auto outer_accumulator = allocate_zero_uint(2 * rns_size * coeff_count, pool);
         for (auto &group : groups)
         {
             auto accumulator = allocate_zero_uint(2 * rns_size * coeff_count, pool);
@@ -2951,22 +3037,23 @@ namespace seal
             Ciphertext group_cipher;
             mod_down(ConstPolyIter(accumulator.get(), coeff_count, rns_size), group_cipher);
             group_cipher.scale() = encrypted.scale() * group.terms.front().diagonal->scale();
-            if (group.giant_step)
+            auto outer = extend_rotation(group_cipher, group.giant_step);
+            for (size_t component = 0; component < 2; ++component)
             {
-                apply_galois_inplace(
-                    group_cipher, galois_tool->get_elt_from_step(group.giant_step), galois_keys, pool);
+                for (size_t i = 0; i < rns_size; ++i)
+                {
+                    size_t key_index = i == decomp_size ? special_index : i;
+                    auto source = outer.get() + (component * rns_size + i) * coeff_count;
+                    auto out = outer_accumulator.get() + (component * rns_size + i) * coeff_count;
+                    add_poly_coeffmod(source, out, coeff_count, key_modulus[key_index], out);
+                }
             }
-            if (!initialized)
-            {
-                destination = std::move(group_cipher);
-                initialized = true;
-            }
-            else
-            {
-                add_inplace(destination, group_cipher);
-            }
+            output_scale = group_cipher.scale();
+            initialized = true;
         }
         if (!initialized) throw invalid_argument("empty double-hoisted BSGS transform");
+        mod_down(ConstPolyIter(outer_accumulator.get(), coeff_count, rns_size), destination);
+        destination.scale() = output_scale;
     }
 
     void Evaluator::switch_key_inplace(

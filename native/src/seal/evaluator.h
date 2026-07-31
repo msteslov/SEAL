@@ -1258,12 +1258,13 @@ namespace seal
             MemoryPoolHandle pool = MemoryManager::GetPool()) const;
 
         /**
-        Evaluates a BSGS plaintext matrix while delaying the modulus-down of
-        baby-step key switches until after each inner product. The diagonals
+        Evaluates a BSGS plaintext matrix with both levels of double hoisting:
+        baby-step key switches are reduced after each inner product and all
+        giant-step key products share one final modulus-down. The diagonals
         must be encoded at key_parms_id so their RNS representation includes
         the special key-switching modulus.
         */
-        void apply_bsgs_inner_double_hoisted(
+        void apply_bsgs_double_hoisted(
             const Ciphertext &encrypted, const std::vector<HoistedBSGSGroup> &groups,
             const GaloisKeys &galois_keys, Ciphertext &destination,
             MemoryPoolHandle pool = MemoryManager::GetPool()) const;
