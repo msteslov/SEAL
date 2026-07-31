@@ -19,6 +19,18 @@
 
 namespace seal
 {
+    struct HoistedBSGSTerm
+    {
+        int baby_step{};
+        const Plaintext *diagonal{};
+    };
+
+    struct HoistedBSGSGroup
+    {
+        int giant_step{};
+        std::vector<HoistedBSGSTerm> terms;
+    };
+
     /**
     Provides operations on ciphertexts. Due to the properties of the encryption scheme, the arithmetic operations pass
     through the encryption layer to the underlying plaintext, changing it according to the type of the operation. Since
@@ -1243,6 +1255,17 @@ namespace seal
         void rotate_vector_many_hoisted(
             const Ciphertext &encrypted, const std::vector<int> &steps, const GaloisKeys &galois_keys,
             std::vector<Ciphertext> &destinations,
+            MemoryPoolHandle pool = MemoryManager::GetPool()) const;
+
+        /**
+        Evaluates a BSGS plaintext matrix while delaying the modulus-down of
+        baby-step key switches until after each inner product. The diagonals
+        must be encoded at key_parms_id so their RNS representation includes
+        the special key-switching modulus.
+        */
+        void apply_bsgs_inner_double_hoisted(
+            const Ciphertext &encrypted, const std::vector<HoistedBSGSGroup> &groups,
+            const GaloisKeys &galois_keys, Ciphertext &destination,
             MemoryPoolHandle pool = MemoryManager::GetPool()) const;
 
         /**
