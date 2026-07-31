@@ -2741,20 +2741,51 @@ namespace seal
         size_t rns_size = decomp_size + 1;
         size_t special_index = key_size - 1;
         uint64_t special = key_modulus[special_index].value();
+        if (decomp_size > size_t(SEAL_MULTIPLY_ACCUMULATE_USER_MOD_MAX))
+        {
+            throw invalid_argument("double-hoisted decomposition exceeds lazy accumulation bound");
+        }
 
         set<int> baby_steps;
+        set<int> giant_steps;
+        double diagonal_scale = 0.0;
+        if (groups.empty()) throw invalid_argument("double-hoisted BSGS groups cannot be empty");
         for (auto &group : groups)
         {
+            if (group.terms.empty()) throw invalid_argument("double-hoisted BSGS group cannot be empty");
+            if (group.terms.size() > size_t(SEAL_MULTIPLY_ACCUMULATE_USER_MOD_MAX))
+            {
+                throw invalid_argument("double-hoisted BSGS group exceeds lazy accumulation bound");
+            }
+            if (!giant_steps.insert(group.giant_step).second)
+            {
+                throw invalid_argument("duplicate giant step in double-hoisted BSGS groups");
+            }
             if (group.giant_step)
             {
                 auto elt = galois_tool->get_elt_from_step(group.giant_step);
                 if (!galois_keys.has_key(elt)) throw invalid_argument("giant Galois key not present");
             }
+            set<int> group_baby_steps;
             for (auto &term : group.terms)
             {
-                if (!term.diagonal || term.diagonal->parms_id() != context_.key_parms_id())
+                if (!term.diagonal || !is_metadata_valid_for(*term.diagonal, context_, true) ||
+                    term.diagonal->parms_id() != context_.key_parms_id() || !term.diagonal->is_ntt_form())
                 {
-                    throw invalid_argument("double-hoisted diagonal must use key_parms_id");
+                    throw invalid_argument("double-hoisted diagonal must be valid NTT plaintext at key_parms_id");
+                }
+                if (!isfinite(term.diagonal->scale()) || term.diagonal->scale() <= 0.0)
+                {
+                    throw invalid_argument("double-hoisted diagonal scale must be finite and positive");
+                }
+                if (diagonal_scale == 0.0) diagonal_scale = term.diagonal->scale();
+                else if (!util::are_close<double>(diagonal_scale, term.diagonal->scale()))
+                {
+                    throw invalid_argument("double-hoisted diagonals must have equal scales");
+                }
+                if (!group_baby_steps.insert(term.baby_step).second)
+                {
+                    throw invalid_argument("duplicate baby step in double-hoisted BSGS group");
                 }
                 baby_steps.insert(term.baby_step);
                 if (term.baby_step)
