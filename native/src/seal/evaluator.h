@@ -1232,6 +1232,20 @@ namespace seal
         }
 
         /**
+        Rotates one CKKS ciphertext by several independently keyed steps while
+        sharing the expensive RNS decomposition of its second component.
+
+        Unlike repeated calls to rotate_vector, this implements single
+        hoisting: the decomposition is computed once and only the automorphism,
+        key product, and modulus-down are repeated for each requested step.
+        Every non-zero step must have a directly generated Galois key.
+        */
+        void rotate_vector_many_hoisted(
+            const Ciphertext &encrypted, const std::vector<int> &steps, const GaloisKeys &galois_keys,
+            std::vector<Ciphertext> &destinations,
+            MemoryPoolHandle pool = MemoryManager::GetPool()) const;
+
+        /**
         Complex conjugates plaintext slot values. When using the CKKS scheme, this function complex conjugates all
         values in the underlying plaintext. Dynamic memory allocations in the process are allocated from the memory pool
         pointed to by the given MemoryPoolHandle.

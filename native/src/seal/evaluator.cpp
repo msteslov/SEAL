@@ -1219,7 +1219,6 @@ namespace seal
         {
             throw invalid_argument("pool is uninitialized");
         }
-
         // Extract encryption parameters.
         auto &context_data = *context_data_ptr;
         auto &next_context_data = *context_data.next_context_data();
@@ -2516,6 +2515,198 @@ namespace seal
                     // Apply rotation for this step
                     this->rotate_internal(encrypted, step, galois_keys, pool);
                 }
+            });
+        }
+    }
+
+    void Evaluator::rotate_vector_many_hoisted(
+        const Ciphertext &encrypted, const vector<int> &steps, const GaloisKeys &galois_keys,
+        vector<Ciphertext> &destinations, MemoryPoolHandle pool) const
+    {
+        if (!is_metadata_valid_for(encrypted, context_) || !is_buffer_valid(encrypted))
+        {
+            throw invalid_argument("encrypted is not valid for encryption parameters");
+        }
+        if (!pool)
+        {
+            throw invalid_argument("pool is uninitialized");
+        }
+        destinations.clear();
+        if (steps.empty())
+        {
+            return;
+        }
+        auto context_data_ptr = context_.get_context_data(encrypted.parms_id());
+        if (!context_data_ptr || context_data_ptr->parms().scheme() != scheme_type::ckks ||
+            !encrypted.is_ntt_form() || encrypted.size() != 2)
+        {
+            throw invalid_argument("hoisted rotations require a size-two CKKS ciphertext in NTT form");
+        }
+        if (galois_keys.parms_id() != context_.key_parms_id())
+        {
+            throw invalid_argument("galois_keys is not valid for encryption parameters");
+        }
+
+        auto &context_data = *context_data_ptr;
+        auto &parms = context_data.parms();
+        auto &key_context_data = *context_.key_context_data();
+        auto &key_modulus = key_context_data.parms().coeff_modulus();
+        auto key_ntt_tables = iter(key_context_data.small_ntt_tables());
+        auto modswitch_factors = key_context_data.rns_tool()->inv_q_last_mod_q();
+        auto galois_tool = key_context_data.galois_tool();
+        size_t coeff_count = parms.poly_modulus_degree();
+        size_t decomp_modulus_size = parms.coeff_modulus().size();
+        size_t key_modulus_size = key_modulus.size();
+        size_t rns_modulus_size = decomp_modulus_size + 1;
+
+        vector<uint32_t> galois_elts;
+        galois_elts.reserve(steps.size());
+        for (auto step : steps)
+        {
+            auto elt = galois_tool->get_elt_from_step(step);
+            if (step && !galois_keys.has_key(elt))
+            {
+                throw invalid_argument("direct Galois key not present for hoisted rotation");
+            }
+            galois_elts.push_back(elt);
+        }
+
+        // DCRT decomposition of c1. Layout is [decomposition limb][key
+        // modulus][coefficient], all in NTT form. This is the expensive part
+        // shared by every requested automorphism.
+        SEAL_ALLOCATE_GET_RNS_ITER(t_target, coeff_count, decomp_modulus_size, pool);
+        set_uint(encrypted.data(1), decomp_modulus_size * coeff_count, t_target);
+        inverse_ntt_negacyclic_harvey(t_target, decomp_modulus_size, key_ntt_tables);
+        auto decomposed = allocate_uint(coeff_count * decomp_modulus_size * rns_modulus_size, pool);
+        for (size_t J = 0; J < decomp_modulus_size; ++J)
+        {
+            for (size_t I = 0; I < rns_modulus_size; ++I)
+            {
+                size_t key_index = I == decomp_modulus_size ? key_modulus_size - 1 : I;
+                CoeffIter operand(decomposed.get() + (J * rns_modulus_size + I) * coeff_count);
+                if (I == J)
+                {
+                    set_uint(encrypted.data(1) + J * coeff_count, coeff_count, operand);
+                }
+                else
+                {
+                    if (key_modulus[J] <= key_modulus[key_index])
+                    {
+                        set_uint(t_target[J], coeff_count, operand);
+                    }
+                    else
+                    {
+                        modulo_poly_coeffs(t_target[J], coeff_count, key_modulus[key_index], operand);
+                    }
+                    ntt_negacyclic_harvey_lazy(operand, key_ntt_tables[key_index]);
+                }
+            }
+        }
+
+        destinations.reserve(steps.size());
+        for (size_t rotation_index = 0; rotation_index < steps.size(); ++rotation_index)
+        {
+            if (!steps[rotation_index])
+            {
+                destinations.push_back(encrypted);
+                continue;
+            }
+            uint32_t galois_elt = galois_elts[rotation_index];
+            auto &key_vector = galois_keys.data(GaloisKeys::get_index(galois_elt));
+            size_t key_component_count = key_vector[0].data().size();
+
+            destinations.push_back(encrypted);
+            auto &destination = destinations.back();
+            SEAL_ALLOCATE_GET_RNS_ITER(temp, coeff_count, decomp_modulus_size, pool);
+            galois_tool->apply_galois_ntt(
+                ConstRNSIter(encrypted.data(0), coeff_count), decomp_modulus_size, galois_elt, temp);
+            set_poly(temp, coeff_count, decomp_modulus_size, destination.data(0));
+            set_zero_poly(coeff_count, decomp_modulus_size, destination.data(1));
+
+            auto t_poly_prod(allocate_zero_poly_array(key_component_count, coeff_count, rns_modulus_size, pool));
+            for (size_t I = 0; I < rns_modulus_size; ++I)
+            {
+                size_t key_index = I == decomp_modulus_size ? key_modulus_size - 1 : I;
+                size_t lazy_counter = size_t(SEAL_MULTIPLY_ACCUMULATE_USER_MOD_MAX);
+                size_t lazy_bound = lazy_counter;
+                auto t_poly_lazy(allocate_zero_poly_array(key_component_count, coeff_count, 2, pool));
+                PolyIter accumulator_iter(t_poly_lazy.get(), 2, coeff_count);
+                for (size_t J = 0; J < decomp_modulus_size; ++J)
+                {
+                    SEAL_ALLOCATE_GET_COEFF_ITER(rotated_operand, coeff_count, pool);
+                    ConstCoeffIter operand(decomposed.get() + (J * rns_modulus_size + I) * coeff_count);
+                    galois_tool->apply_galois_ntt(operand, galois_elt, rotated_operand);
+                    SEAL_ITERATE(iter(key_vector[J].data(), accumulator_iter), key_component_count, [&](auto K) {
+                        SEAL_ITERATE(iter(rotated_operand, get<0>(K)[key_index], get<1>(K)), coeff_count, [&](auto L) {
+                            unsigned long long product[2]{ 0, 0 };
+                            multiply_uint64(get<0>(L), get<1>(L), product);
+                            add_uint128(product, get<2>(L).ptr(), product);
+                            if (lazy_counter)
+                            {
+                                get<2>(L)[0] = product[0];
+                                get<2>(L)[1] = product[1];
+                            }
+                            else
+                            {
+                                get<2>(L)[0] = barrett_reduce_128(product, key_modulus[key_index]);
+                                get<2>(L)[1] = 0;
+                            }
+                        });
+                    });
+                    if (!--lazy_counter)
+                    {
+                        lazy_counter = lazy_bound;
+                    }
+                }
+                PolyIter product_iter(t_poly_prod.get() + I * coeff_count, coeff_count, rns_modulus_size);
+                SEAL_ITERATE(iter(accumulator_iter, product_iter), key_component_count, [&](auto K) {
+                    SEAL_ITERATE(iter(get<0>(K), *get<1>(K)), coeff_count, [&](auto L) {
+                        get<1>(L) = lazy_counter == lazy_bound
+                            ? static_cast<uint64_t>(*get<0>(L))
+                            : barrett_reduce_128(get<0>(L).ptr(), key_modulus[key_index]);
+                    });
+                });
+            }
+
+            PolyIter product_iter(t_poly_prod.get(), coeff_count, rns_modulus_size);
+            SEAL_ITERATE(iter(destination, product_iter), key_component_count, [&](auto I) {
+                CoeffIter t_last(get<1>(I)[decomp_modulus_size]);
+                inverse_ntt_negacyclic_harvey_lazy(t_last, key_ntt_tables[key_modulus_size - 1]);
+                uint64_t qk = key_modulus[key_modulus_size - 1].value();
+                uint64_t qk_half = qk >> 1;
+                SEAL_ITERATE(t_last, coeff_count, [&](auto &J) {
+                    J = barrett_reduce_64(J + qk_half, key_modulus[key_modulus_size - 1]);
+                });
+                SEAL_ITERATE(iter(I, key_modulus, key_ntt_tables, modswitch_factors), decomp_modulus_size, [&](auto J) {
+                    SEAL_ALLOCATE_GET_COEFF_ITER(t_ntt, coeff_count, pool);
+                    uint64_t qi = get<1>(J).value();
+                    if (qk > qi)
+                    {
+                        modulo_poly_coeffs(t_last, coeff_count, get<1>(J), t_ntt);
+                    }
+                    else
+                    {
+                        set_uint(t_last, coeff_count, t_ntt);
+                    }
+                    uint64_t fix = qi - barrett_reduce_64(qk_half, get<1>(J));
+                    SEAL_ITERATE(t_ntt, coeff_count, [fix](auto &K) { K += fix; });
+                    uint64_t qi_lazy = qi << 1;
+                    ntt_negacyclic_harvey_lazy(t_ntt, get<2>(J));
+#if SEAL_USER_MOD_BIT_COUNT_MAX > 60
+                    SEAL_ITERATE(t_ntt, coeff_count, [&](auto &K) {
+                        K -= SEAL_COND_SELECT(K >= qi_lazy, qi_lazy, 0);
+                    });
+#else
+                    qi_lazy = qi << 2;
+#endif
+                    SEAL_ITERATE(iter(get<0, 1>(J), t_ntt), coeff_count, [&](auto K) {
+                        get<0>(K) += qi_lazy - get<1>(K);
+                    });
+                    multiply_poly_scalar_coeffmod(
+                        get<0, 1>(J), coeff_count, get<3>(J), get<1>(J), get<0, 1>(J));
+                    add_poly_coeffmod(
+                        get<0, 1>(J), get<0, 0>(J), coeff_count, get<1>(J), get<0, 0>(J));
+                });
             });
         }
     }
